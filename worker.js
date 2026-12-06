@@ -6,7 +6,7 @@ const ONLINE_TTL_MS = 90 * 1000;
 const OFFLINE_KEEP_MS = 30 * 24 * 3600e3;
 const MAX_ROOMS = 500;
 const MAX_ROOMS_PER_TOKEN = 5;
-const MAX_BUFFER_NOTE = 0; // Workers do not expose bufferedAmount; relay is best-effort
+const PRESENCE_MS = 30 * 1000; // while the host is on the relay, refresh the room every 30 s
 
 const clean = (v, max) => String(v == null ? '' : v).replace(/[\t\r\n]/g, ' ').slice(0, max);
 const cleanId = (v) => String(v == null ? '' : v).replace(/[^\w\-]/g, '_').slice(0, 64);
@@ -86,6 +86,16 @@ export class Directory {
       return text(200, 'OK\nroom=' + id + '\n');
     }
 
+    // internal: sent by the Room Durable Object while the host is connected to the relay (replaces in-game heartbeat)
+    if (action === 'presence') {
+      const r = rooms[id];
+      if (!r || r.token !== token) return text(403, 'ERR\nbad_token\n');
+      if (q.get('offline') === '1') { r.seen = 0; r.players = 0; }
+      else { r.seen = Date.now(); r.players = Math.max(parseInt(q.get('players') || '1', 10) || 1, 1); }
+      await this.save();
+      return text(200, 'OK\n');
+    }
+
     if (action === 'heartbeat' || action === 'offline' || action === 'remove') {
       const r = rooms[id];
       if (!r) return text(404, 'ERR\nnotfound\n');
@@ -101,7 +111,14 @@ export class Directory {
 }
 
 export class Room {
-  constructor(state, env) { this.state = state; this.env = env; this.host = null; this.guests = new Map(); this.nextId = 1; this.capacity = 16; }
+  constructor(state, env) { this.state = state; this.env = env; this.host = null; this.guests = new Map(); this.nextId = 1; this.capacity = 16; this.timer = null; this.roomId = ''; this.key = ''; this.origin = ''; }
+
+  // tell the room list that the host is (still) here. No in-game HTTP heartbeat needed.
+  presence(offline) {
+    const url = this.origin + '/bridge?action=presence&room=' + encodeURIComponent(this.roomId) + '&token=' + encodeURIComponent(this.key) +
+      (offline ? '&offline=1' : '&players=' + (this.guests.size + 1));
+    return this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName('main')).fetch(new Request(url)).catch(() => {});
+  }
 
   async fetch(req) {
     const u = new URL(req.url);
@@ -120,6 +137,10 @@ export class Room {
       this.capacity = m ? parseInt(m[1], 10) : 16;
       if (this.host) try { this.host.close(4001, 'replaced'); } catch (e) {}
       this.host = ws;
+      this.roomId = id; this.key = key; this.origin = u.origin;
+      if (this.timer) clearInterval(this.timer);
+      this.presence(false);
+      this.timer = setInterval(() => this.presence(false), PRESENCE_MS);
       ws.addEventListener('message', (ev) => {
         if (typeof ev.data === 'string' || ev.data.byteLength < 2) return;
         const dv = new DataView(ev.data);
@@ -128,7 +149,7 @@ export class Room {
         if (guest) try { guest.send(ev.data.slice(2)); } catch (e) {}
       });
       ws.addEventListener('close', () => {
-        if (this.host === ws) { this.host = null; for (const g of this.guests.values()) try { g.close(4002, 'host_left'); } catch (e) {} this.guests.clear(); }
+        if (this.host === ws) { this.host = null; if (this.timer) { clearInterval(this.timer); this.timer = null; } this.presence(true); for (const g of this.guests.values()) try { g.close(4002, 'host_left'); } catch (e) {} this.guests.clear(); }
       });
       return new Response(null, { status: 101, webSocket: client });
     }
