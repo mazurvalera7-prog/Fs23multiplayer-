@@ -8,6 +8,8 @@ const MAX_ROOMS = 500;
 const MAX_ROOMS_PER_TOKEN = 5;
 const PRESENCE_MS = 30 * 1000;
 const MAX_VOICE_FRAME = 512; // drop larger frames
+const MAX_VOICE_PEERS = 24;   // sockets per room
+const MAX_VOICE_FPS = 100;    // frames per second accepted from one socket
 
 const clean = (v, max) => String(v == null ? '' : v).replace(/[\t\r\n]/g, ' ').slice(0, max);
 const cleanId = (v) => String(v == null ? '' : v).replace(/[^\w\-]/g, '_').slice(0, 64);
@@ -20,7 +22,7 @@ export default {
     if (u.pathname === '/relay') {
       if (req.headers.get('Upgrade') !== 'websocket') return text(426, 'websocket required');
       const id = cleanId(u.searchParams.get('room'));
-      if (!id) return text(400, 'no rum');
+      if (!id) return text(400, 'no room');
       return env.ROOM.get(env.ROOM.idFromName(id)).fetch(req);
     }
     if (u.pathname === '/voice') {
@@ -122,6 +124,7 @@ export class Room {
     this.host = null;
     this.guests = new Map();
     this.voice = new Map(); // uid -> WebSocket  (voice chat)
+    this.voiceChecked = false;
     this.nextId = 1;
     this.capacity = 16;
     this.timer = null;
@@ -154,9 +157,21 @@ export class Room {
       const uid = cleanId(u.searchParams.get('uid') || ('u' + Math.random().toString(36).slice(2, 10)));
       if (!room) return text(400, 'no room');
 
+      // only rooms that are registered in the room list may use voice (stops random room names from creating objects)
+      if (!this.voiceChecked) {
+        const chk = await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName('main')).fetch(new Request(u.origin + '/bridge?action=details&room=' + encodeURIComponent(room))).catch(() => null);
+        if (!chk || !chk.ok) return text(404, 'no such room');
+        this.voiceChecked = true;
+      }
+
       const pair = new WebSocketPair();
       const [client, ws] = Object.values(pair);
       ws.accept();
+
+      if (!this.voice.has(uid) && this.voice.size >= MAX_VOICE_PEERS) {
+        try { ws.close(4406, 'full'); } catch (e) {}
+        return new Response(null, { status: 101, webSocket: client });
+      }
 
       // replace previous connection of same uid
       if (this.voice.has(uid)) {
@@ -164,9 +179,13 @@ export class Room {
       }
       this.voice.set(uid, ws);
 
+      let winStart = Date.now(), winCount = 0;
       ws.addEventListener('message', (ev) => {
         if (typeof ev.data === 'string') return;
         if (ev.data.byteLength > MAX_VOICE_FRAME) return; // drop oversized
+        const now = Date.now();
+        if (now - winStart >= 1000) { winStart = now; winCount = 0; }
+        if (++winCount > MAX_VOICE_FPS) return;           // rate limit
         // frame already contains [ver][senderId 2b][seq][payload] from client
         this.broadcastVoice(uid, ev.data);
       });
