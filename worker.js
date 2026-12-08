@@ -1,12 +1,13 @@
-// FS23 Mobile multiplayer on Cloudflare Workers (no server to run). Same protocol as server/server.js:
-//   HTTP  /bridge?action=...   room list      (Durable Object "Directory")
-//   WSS   /relay?role=host|guest&room=ID      packet relay      (one Durable Object "Room" per room)
-// No access keys: anyone can host or join. A per-host token only protects a room from being taken over.
+// FS23 Mobile multiplayer + voice on Cloudflare Workers
+// Original relay protocol kept 100% compatible.
+// New: WSS /voice?room=ID&uid=USERID   — voice frames are broadcast to all other participants in the room.
+
 const ONLINE_TTL_MS = 90 * 1000;
 const OFFLINE_KEEP_MS = 30 * 24 * 3600e3;
 const MAX_ROOMS = 500;
 const MAX_ROOMS_PER_TOKEN = 5;
-const PRESENCE_MS = 30 * 1000; // while the host is on the relay, refresh the room every 30 s
+const PRESENCE_MS = 30 * 1000;
+const MAX_VOICE_FRAME = 512; // drop larger frames
 
 const clean = (v, max) => String(v == null ? '' : v).replace(/[\t\r\n]/g, ' ').slice(0, max);
 const cleanId = (v) => String(v == null ? '' : v).replace(/[^\w\-]/g, '_').slice(0, 64);
@@ -19,12 +20,18 @@ export default {
     if (u.pathname === '/relay') {
       if (req.headers.get('Upgrade') !== 'websocket') return text(426, 'websocket required');
       const id = cleanId(u.searchParams.get('room'));
-      if (!id) return text(400, 'no room');
+      if (!id) return text(400, 'no rum');
       return env.ROOM.get(env.ROOM.idFromName(id)).fetch(req);
+    }
+    if (u.pathname === '/voice') {
+      if (req.headers.get('Upgrade') !== 'websocket') return text(426, 'websocket required');
+      const id = cleanId(u.searchParams.get('room'));
+      if (!id) return text(400, 'no room');
+      return env.ROOM.get(env.ROOM.idFromName(id)).fetch(req); // same Room DO, different path
     }
     if (u.pathname === '/' || u.pathname === '/health') {
       const r = await env.DIRECTORY.get(env.DIRECTORY.idFromName('main')).fetch(new Request(u.origin + '/bridge?action=ping'));
-      return new Response(JSON.stringify({ ok: true, service: 'FS23 Mobile Multiplayer (Workers)', info: (await r.text()).trim().split('\n').slice(1) }), { headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ ok: true, service: 'FS23 Mobile Multiplayer + Voice (Workers)', info: (await r.text()).trim().split('\n').slice(1) }), { headers: { 'Content-Type': 'application/json' } });
     }
     return text(404, 'not found');
   },
@@ -58,7 +65,6 @@ export class Directory {
 
     if (action === 'details') { const r = rooms[id]; return r ? text(200, 'OK\n' + this.line(id, r) + '\n') : text(404, 'ERR\nnotfound\n'); }
 
-    // internal: used by Room Durable Object when a host connects to the relay
     if (action === 'check') {
       const r = rooms[id];
       if (!r || r.token !== token) return text(403, 'ERR\nbad_token\n');
@@ -86,7 +92,6 @@ export class Directory {
       return text(200, 'OK\nroom=' + id + '\n');
     }
 
-    // internal: sent by the Room Durable Object while the host is connected to the relay (replaces in-game heartbeat)
     if (action === 'presence') {
       const r = rooms[id];
       if (!r || r.token !== token) return text(403, 'ERR\nbad_token\n');
@@ -111,17 +116,69 @@ export class Directory {
 }
 
 export class Room {
-  constructor(state, env) { this.state = state; this.env = env; this.host = null; this.guests = new Map(); this.nextId = 1; this.capacity = 16; this.timer = null; this.roomId = ''; this.key = ''; this.origin = ''; }
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.host = null;
+    this.guests = new Map();
+    this.voice = new Map(); // uid -> WebSocket  (voice chat)
+    this.nextId = 1;
+    this.capacity = 16;
+    this.timer = null;
+    this.roomId = '';
+    this.key = '';
+    this.origin = '';
+  }
 
-  // tell the room list that the host is (still) here. No in-game HTTP heartbeat needed.
   presence(offline) {
     const url = this.origin + '/bridge?action=presence&room=' + encodeURIComponent(this.roomId) + '&token=' + encodeURIComponent(this.key) +
       (offline ? '&offline=1' : '&players=' + (this.guests.size + 1));
     return this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName('main')).fetch(new Request(url)).catch(() => {});
   }
 
+  // Broadcast a binary voice frame to everyone except the sender
+  broadcastVoice(senderUid, data) {
+    for (const [uid, ws] of this.voice) {
+      if (uid === senderUid) continue;
+      try { ws.send(data); } catch (e) {}
+    }
+  }
+
   async fetch(req) {
     const u = new URL(req.url);
+    const path = u.pathname;
+
+    // ========== VOICE endpoint ==========
+    if (path === '/voice') {
+      const room = cleanId(u.searchParams.get('room'));
+      const uid = cleanId(u.searchParams.get('uid') || ('u' + Math.random().toString(36).slice(2, 10)));
+      if (!room) return text(400, 'no room');
+
+      const pair = new WebSocketPair();
+      const [client, ws] = Object.values(pair);
+      ws.accept();
+
+      // replace previous connection of same uid
+      if (this.voice.has(uid)) {
+        try { this.voice.get(uid).close(4001, 'replaced'); } catch (e) {}
+      }
+      this.voice.set(uid, ws);
+
+      ws.addEventListener('message', (ev) => {
+        if (typeof ev.data === 'string') return;
+        if (ev.data.byteLength > MAX_VOICE_FRAME) return; // drop oversized
+        // frame already contains [ver][senderId 2b][seq][payload] from client
+        this.broadcastVoice(uid, ev.data);
+      });
+
+      ws.addEventListener('close', () => {
+        if (this.voice.get(uid) === ws) this.voice.delete(uid);
+      });
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // ========== original /relay logic (unchanged) ==========
     const role = u.searchParams.get('role');
     const id = cleanId(u.searchParams.get('room'));
     const pair = new WebSocketPair();
@@ -149,7 +206,13 @@ export class Room {
         if (guest) try { guest.send(ev.data.slice(2)); } catch (e) {}
       });
       ws.addEventListener('close', () => {
-        if (this.host === ws) { this.host = null; if (this.timer) { clearInterval(this.timer); this.timer = null; } this.presence(true); for (const g of this.guests.values()) try { g.close(4002, 'host_left'); } catch (e) {} this.guests.clear(); }
+        if (this.host === ws) {
+          this.host = null;
+          if (this.timer) { clearInterval(this.timer); this.timer = null; }
+          this.presence(true);
+          for (const g of this.guests.values()) try { g.close(4002, 'host_left'); } catch (e) {}
+          this.guests.clear();
+        }
       });
       return new Response(null, { status: 101, webSocket: client });
     }
