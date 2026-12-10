@@ -33,7 +33,7 @@ export default {
     }
     if (u.pathname === '/' || u.pathname === '/health') {
       const r = await env.DIRECTORY.get(env.DIRECTORY.idFromName('main')).fetch(new Request(u.origin + '/bridge?action=ping'));
-      return new Response(JSON.stringify({ ok: true, service: 'FS23 Mobile Multiplayer + Voice (Workers)', info: (await r.text()).trim().split('\n').slice(1) }), { headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ ok: true, service: 'FS23 Mobile Multiplayer + Voice v2 STAMPED (Workers)', info: (await r.text()).trim().split('\n').slice(1) }), { headers: { 'Content-Type': 'application/json' } });
     }
     return text(404, 'not found');
   },
@@ -125,6 +125,8 @@ export class Room {
     this.guests = new Map();
     this.voice = new Map(); // uid -> WebSocket  (voice chat)
     this.voiceChecked = false;
+    this.voiceIds = new Map(); // uid -> numeric sender id
+    this.nextVoiceId = 1;
     this.nextId = 1;
     this.capacity = 16;
     this.timer = null;
@@ -186,8 +188,16 @@ export class Room {
         const now = Date.now();
         if (now - winStart >= 1000) { winStart = now; winCount = 0; }
         if (++winCount > MAX_VOICE_FPS) return;           // rate limit
-        // frame already contains [ver][senderId 2b][seq][payload] from client
-        this.broadcastVoice(uid, ev.data);
+        // client frame:  [ver][seq 2][pred 2][idx 1][adpcm...]
+        // server frame:  [ver][senderId 2][seq 2][pred 2][idx 1][adpcm...]   (server assigns senderId, clients cannot spoof it)
+        const src = new Uint8Array(ev.data);
+        if (src.length < 6) return;
+        let sid = this.voiceIds.get(uid);
+        if (sid === undefined) { sid = this.nextVoiceId; this.nextVoiceId = (this.nextVoiceId % 65535) + 1; this.voiceIds.set(uid, sid); }
+        const out = new Uint8Array(src.length + 2);
+        out[0] = src[0]; out[1] = sid >> 8; out[2] = sid & 255;
+        out.set(src.subarray(1), 3);
+        this.broadcastVoice(uid, out.buffer);
       });
 
       ws.addEventListener('close', () => {
